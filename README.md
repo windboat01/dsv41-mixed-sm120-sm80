@@ -130,6 +130,12 @@ maps **one** copy under `/dev/shm` and both ranks open it read-only, which is wh
 
 ## Known limitations
 
+- **No KV connector (LMCache) can be used with this split.** The 23/17 cut falls inside a
+  DeepSeek-V4.1 KV-sharing group, so the model's cross-stage cache relay is required, and
+  the relay refuses to coexist with `kv_transfer_config` (two owners of the same block
+  content, and mutually exclusive KV allocations). Relay-free cuts are only 1, 2, 8, 14, 20,
+  and 20/20 needs 11.3 GiB more on the A100 stage than it has. Full mechanism and the
+  reproduction path: [`docs/lmcache-and-pp-relay.md`](docs/lmcache-and-pp-relay.md).
 - **Decode is PP-latency bound.** Two pipeline stages execute sequentially, so a step
   costs the sum of both stages (~8.8 ms). Setups with 8 GPUs in a single EP group
   reach ~166 tok/s at the same context; we reach 113. This is a topology cost, not a
