@@ -1,8 +1,25 @@
 # DeepSeek-V4.1-Flash on a mixed SM120 + SM80 pipeline
 
-Serving **DeepSeek-V4.1-Flash-1017** (FP8 checkpoint, 763 B params) on a single node with
-**2× RTX PRO 6000 (SM120, 96 GiB) + 2× A100 80 GiB (SM80)**, using pipeline parallelism
-across two different GPU architectures.
+![GPUs](https://img.shields.io/badge/GPUs-2%C3%97PRO%206000%20%2B%202%C3%97A100-blue)
+![KV pool](https://img.shields.io/badge/KV%20pool-3.70M%20tokens-green)
+![prefill](https://img.shields.io/badge/prefill-9%2C570%20tok%2Fs-orange)
+![decode](https://img.shields.io/badge/decode-113%20tok%2Fs%20%40C%3D1-yellow)
+![build](https://img.shields.io/badge/no%20CUDA%20recompilation-33%20modules-lightgrey)
+
+**A 763 B-parameter model with a 1M context and 3.53× concurrency — on four GPUs, two of
+which are Ampere.** The stage that carries 23 of the 40 layers runs on RTX PRO 6000
+(SM120), the stage that carries the last 17 layers plus the DSpark head runs on A100
+(SM80), and they exchange packed compressed-KV records across the architecture boundary
+every step.
+
+| | |
+|---|---|
+| KV pool | **3,699,831 tokens** = 3.53× at 1M context |
+| Cold prefill | **9,570 tok/s** peak (2,393 tok/s per GPU), flat to ~100K |
+| Decode | 113 tok/s at C=1 (greedy + DSpark K=4), 583 tok/s at C=16 |
+| Quality | GSM8K 96.5%, 18-prompt battery 17/18, 400K needle all depths |
+
+
 
 Everything ships as **Python overlay files** on top of the official vLLM nightly image —
 no local CUDA compilation, no custom torch build.
