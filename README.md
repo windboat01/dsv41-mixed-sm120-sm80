@@ -21,6 +21,42 @@ paths, and exchange hidden states plus compressed-KV relay buffers every step.
 
 ---
 
+## Why this configuration is worth looking at
+
+**1. A 763 B-parameter model, a 1M context and 3.53× concurrency on four GPUs.**
+Two 96 GiB cards and two 80 GiB cards hold the whole checkpoint plus
+3,699,831 tokens of KV. Published V4.1-Flash deployments with a comparable pool use
+8 GPUs, i.e. twice the silicon for the same model.
+
+**2. The highest prefill throughput per GPU we could find in any published setup.**
+Peak **9,570 tok/s** (flat to ~100K context) on four cards = **2,393 tok/s per GPU**,
+against 1,269 for an 8× CMP 170HX deployment and ~342 for an 8× A100 one. The SM120
+stage carries 23 of the 40 layers at ~4.2 ms per layer-step versus ~21.8 ms on the
+Ampere stage, which is where the headroom comes from.
+
+**3. Capacity was bought with layer placement, not with precision.**
+Moving one layer from the 80 GiB stage to the 96 GiB stage (22/18 → 23/17) took the KV
+pool from 1.71M to **3.70M tokens**. The KV record stayed at FP8 (584 B/token) and the
+indexer at FP8 (132 B/token); GSM8K is 96.5% and the 18-prompt battery 17/18. No
+quality lever was traded away for the capacity gain.
+
+**4. Cross-architecture pipeline parallelism, which has no public precedent.**
+The SM120 stage and the SM80 stage use different kernels, different KV layouts and
+different quantisation paths, and exchange hidden states plus packed compressed-KV
+records across the boundary every step (`pp_relay_convert.py`, with the `.relay_in`
+replica layer that keeps both stages in the same scheduler cache group). Every other
+V4.1-Flash deployment we found is homogeneous.
+
+**5. An FP8 sparse indexer cache on SM80 — 132 B/token instead of 68 B MXFP4.**
+SM80 has no native `e4m3`, so the store kernel is built from integer arithmetic in
+Triton; it is bit-exact against the torch reference and 69× faster than it. Top-8 key
+overlap with the unquantised reference is **95.31%**, versus 79.30% for the 4-bit path.
+
+**6. Reproducible without a custom build.**
+33 Python modules on top of the official nightly image; no CUDA recompilation, no
+custom torch. `patches/` + `overlay/` applied to the pinned third-party commit
+reproduces all 33 files byte for byte.
+
 ## Results (2× PRO 6000 + 2× A100, TP2×PP2, 23/17 split, 1M context)
 
 | Metric | Value |
