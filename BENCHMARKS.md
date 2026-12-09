@@ -47,13 +47,24 @@ to more than double the KV budget, and a second layer pushes the PRO card to the
 
 ## 2. Prefill (cold, unique prefix)
 
-| Prompt | Time | Throughput |
-|---|---:|---:|
-| 242K | 33.9 s | 7,150 tok/s |
-| 255K | 35.1 s | 7,250 tok/s |
+Throughput curve — every request used a freshly generated prompt, so nothing hits the
+prefix cache (non-streaming, `max_tokens=1`, elapsed ≈ prefill + one decode step):
+
+| Prompt tokens | Time | Throughput |
+|---:|---:|---:|
+| 24,336 | 2.65 s | 9,189 tok/s |
+| **48,989** | 5.12 s | **9,570 tok/s** (peak) |
+| 97,546 | 10.61 s | 9,196 tok/s |
+| 195,858 | 23.92 s | 8,188 tok/s |
+| 391,660 | 62.48 s | 6,269 tok/s |
+| 774,261 | 181.37 s | 4,269 tok/s |
 | 1,016,635 | 287.7 s | 3,534 tok/s |
 
+The curve is flat to ~100K and then falls off as the compressed-KV gather starts to
+dominate — 9.6K tok/s at 49K vs 3.5K at 1M.
+
 Prefill attribution (CUDA-event instrumentation, PP1 = A100 stage):
+
 
 | Stage | attention+indexer | per layer-step |
 |---|---:|---:|
@@ -93,9 +104,9 @@ K=5 with a 48% per-token acceptance.
 
 | Setup | tok/s per GPU |
 |---|---:|
-| **This work** | **1,812** |
-| Zanooda (8×170HX) | 1,269 |
-| 8×A100 (#57144) | ~375 |
+| **This work** (peak, 49K) | **2,393** |
+| Zanooda (8×170HX, 147K) | 1,269 |
+| 8×A100 (#57144, 100K) | ~342 |
 
 The mixed pipeline wins on prefill because the SM120 cards do 23 of the 40 layers at a
 per-layer cost 5× lower than Ampere, while the A100s only carry the tail plus the DSpark

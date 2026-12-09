@@ -26,6 +26,7 @@ paths, and exchange hidden states plus compressed-KV relay buffers every step.
 | Metric | Value |
 |---|---|
 | KV cache pool | **3,699,831 tokens** = **3.53×** concurrency at 1M |
+| Cold prefill, 49K (peak) | **5.12 s** → **9,570 tok/s** |
 | Cold prefill, 255K | **35.1 s** → 7,250 tok/s |
 | Cold prefill, 1M | **287.7 s** → 3,534 tok/s |
 | Decode, C=1, greedy + DSpark K=4 | **113–114 tok/s** |
