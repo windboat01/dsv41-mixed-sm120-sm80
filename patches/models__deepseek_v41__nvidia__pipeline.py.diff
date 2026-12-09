@@ -1,0 +1,176 @@
+--- a/vllm/models/deepseek_v41/nvidia/pipeline.py
++++ b/vllm/models/deepseek_v41/nvidia/pipeline.py
+@@ -4,6 +4,8 @@
+ 
+ from __future__ import annotations
+ 
++import os
++
+ from dataclasses import dataclass, replace
+ from typing import TYPE_CHECKING, Any, cast
+ 
+@@ -11,9 +13,12 @@
+ from torch import nn
+ 
+ from vllm.forward_context import get_forward_context
++from vllm.logger import init_logger
+ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+ 
++logger = init_logger(__name__)
++
+ if TYPE_CHECKING:
+     from vllm.config import VllmConfig
+     from vllm.models.deepseek_v41.attention import (
+@@ -122,6 +127,11 @@
+     return tuple(boundaries)
+ 
+ 
++# Mixed-arch relay: the replica must not share a layer name with the upstream
++# stage's real cache, or `get_global_kv_cache_groups` refuses the differing specs.
++RELAY_SUFFIX = ".relay_in"
++
++
+ class PipelineCache(nn.Module, AttentionLayerBase):
+     """A source-named replica participates in the same scheduler cache group."""
+ 
+@@ -177,12 +187,18 @@
+         self.main_cache: PipelineCache | None = None
+         self.index_cache: DeepseekV4IndexerCache | None = None
+         self.main_row_bytes = 0
++        # Byte width on the wire (the peer stage's record). Empty = same format.
++        self.kv_wire_bytes = int(os.environ.get("VLLM_PP_RELAY_WIRE_KV", "0") or 0) or None
++        self.index_wire_bytes = (
++            int(os.environ.get("VLLM_PP_RELAY_WIRE_INDEX", "0") or 0) or None
++        )
+         self.index_row_bytes = _indexer_k_cache_head_dim(
+             self.config.index_head_dim, _indexer_uses_fp4(vllm_config)
+         )
+         if incoming.kv_source is not None:
+             self.main_cache = PipelineCache(
+-                vllm_config, f"{prefix}.layers.{incoming.kv_source}.attn"
++                vllm_config,
++                f"{prefix}.layers.{incoming.kv_source}.attn{RELAY_SUFFIX}",
+             )
+         if incoming.indexer_k_source is not None:
+             source = incoming.indexer_k_source
+@@ -196,7 +212,7 @@
+             self.index_cache = indexer_cache_cls(
+                 head_dim=self.index_row_bytes,
+                 dtype=torch.uint8,
+-                prefix=f"{prefix}.layers.{source}.attn.indexer.k_cache",
++                prefix=f"{prefix}.layers.{source}.attn.indexer.k_cache{RELAY_SUFFIX}",
+                 cache_config=vllm_config.cache_config,
+                 compress_ratio=self.config.compress_ratios[source],
+             )
+@@ -219,7 +235,7 @@
+                 f"pp_main_kv_{source}",
+                 f"{self.prefix}.layers.{source}.attn",
+                 source,
+-                self.main_row_bytes,
++                self.kv_wire_bytes or self.main_row_bytes,
+             )
+         source = boundary.indexer_k_source
+         if source is not None:
+@@ -227,7 +243,7 @@
+                 f"pp_index_k_{source}",
+                 f"{self.prefix}.layers.{source}.attn.indexer.k_cache",
+                 source,
+-                self.index_row_bytes,
++                self.index_wire_bytes or self.index_row_bytes,
+             )
+ 
+     def empty_tensors(
+@@ -253,6 +269,33 @@
+             )
+         return tensors
+ 
++    @staticmethod
++    def _convert_records(
++        key: str, rows: torch.Tensor, local_bytes: int, wire_bytes: int
++    ) -> torch.Tensor:
++        from .pp_relay_convert import (
++            convert_index_fp8_to_mxfp4,
++            convert_index_mxfp4_to_fp8,
++            convert_nvfp4_to_v4,
++            convert_v4_to_nvfp4,
++        )
++
++        if key.startswith("pp_main_kv"):
++            if (local_bytes, wire_bytes) == (584, 288):
++                return convert_v4_to_nvfp4(
++                    rows[:, :576].contiguous(), rows[:, 576:584].contiguous()
++                )
++            if (local_bytes, wire_bytes) == (288, 584):
++                return convert_nvfp4_to_v4(rows.contiguous())
++        elif key.startswith("pp_index_k"):
++            if (local_bytes, wire_bytes) == (132, 68):
++                return convert_index_fp8_to_mxfp4(rows.contiguous())
++            if (local_bytes, wire_bytes) == (68, 132):
++                return convert_index_mxfp4_to_fp8(rows.contiguous())
++        raise NotImplementedError(
++            f"no relay converter for {key}: {local_bytes} -> {wire_bytes} bytes"
++        )
++
+     def transfer(
+         self,
+         positions: torch.Tensor,
+@@ -274,15 +317,50 @@
+         metadata = context.attn_metadata
+         if not isinstance(metadata, dict) or not metadata:
+             return tensors
+-        for key, prefix, source, _ in self._cache_entries(boundary):
+-            copy_pipeline_cache_rows(
+-                self.context[prefix].kv_cache,
+-                tensors[key],
+-                positions,
+-                cast(Any, metadata[prefix]).slot_mapping,
+-                self.config.compress_ratios[source],
+-                scatter=importing,
++        for key, prefix, source, wire_bytes in self._cache_entries(boundary):
++            # The stage-local replica of an upstream cache carries the relay
++            # suffix, so look it up under that name first.
++            ctx_obj = self.context.get(prefix)
++            meta_obj = metadata.get(prefix)
++            if ctx_obj is None or meta_obj is None:
++                ctx_obj = self.context.get(prefix + RELAY_SUFFIX) or ctx_obj
++                meta_obj = metadata.get(prefix + RELAY_SUFFIX) or meta_obj
++            assert ctx_obj is not None, f"relay cache missing: {prefix}"
++            assert meta_obj is not None, f"relay metadata missing: {prefix}"
++            cache = ctx_obj.kv_cache
++            slot_mapping = cast(Any, meta_obj).slot_mapping
++            ratio = self.config.compress_ratios[source]
++            local_bytes = cache.shape[-1]
++            logger.info_once(
++                "relay %s: local_bytes=%d wire_bytes=%d path=%s",
++                key,
++                local_bytes,
++                wire_bytes,
++                "copy" if importing or local_bytes == wire_bytes else "convert",
+             )
++            if importing or local_bytes == wire_bytes:
++                copy_pipeline_cache_rows(
++                    cache,
++                    tensors[key],
++                    positions,
++                    slot_mapping,
++                    ratio,
++                    scatter=importing,
++                )
++            else:
++                # Mixed-arch export: gather this stage's records, then re-encode
++                # them into the peer's record format.
++                staging = torch.zeros(
++                    (tensors[key].shape[0], local_bytes),
++                    dtype=torch.uint8,
++                    device=cache.device,
++                )
++                copy_pipeline_cache_rows(
++                    cache, staging, positions, slot_mapping, ratio, scatter=False
++                )
++                tensors[key].copy_(
++                    self._convert_records(key, staging, local_bytes, wire_bytes)
++                )
+         for key, buffer in (("pp_topk", topk), ("pp_candidates", candidates)):
+             if key in tensors:
+                 assert buffer is not None

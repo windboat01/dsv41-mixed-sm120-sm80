@@ -1,0 +1,18 @@
+dsv41-mixed-sm120-sm80
+Copyright 2026 comate
+
+This product bundles work derived from:
+
+1. vLLM (https://github.com/vllm-project/vllm), Apache License 2.0.
+   In particular upstream PR #66497 ("native SM80 CuTe DSL backend").
+   All files under overlay/ and patches/ are derived from vLLM sources and
+   remain under the Apache License 2.0.
+
+2. Zanooda/deepseek-v4.1-flash-cmp170hx (commit 2553c3c5beff87064e97ce0c2767f8d09db6cb3c),
+   an SM80 patch set for 8x CMP 170HX. Its 18 overlay modules are NOT
+   redistributed here; the build recipe fetches them from that repository.
+   No licence file was present in the upstream tree at the pinned commit;
+   consult the repository owner before redistributing those files.
+
+3. DeepSeek-V4.1-Flash model weights are NOT included and remain subject to
+   DeepSeek's model licence.

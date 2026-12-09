@@ -1,0 +1,47 @@
+--- a/vllm/models/deepseek_v41/nvidia/model.py
++++ b/vllm/models/deepseek_v41/nvidia/model.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import os
+ import typing
+ from collections.abc import Callable, Iterable
+ from functools import partial
+@@ -883,10 +884,15 @@
+                 DeepseekV41AmpereAttention,
+             )
+ 
++            from .flashinfer_sparse import DeepseekV4FlashInferSM120Attention
++
+             allowed_relay_attn = (
+                 DeepseekV4FlashMLAAttention,
+                 DeepseekV4MegaAttnAttention,
+                 DeepseekV41AmpereAttention,
++                # Mixed-arch PP: the SM120 stage relays its packed compressed
++                # cache to the SM80 stage through the record converter.
++                DeepseekV4FlashInferSM120Attention,
+             )
+         else:
+             allowed_relay_attn = ()
+@@ -894,7 +900,11 @@
+             self.parallel_config.prefill_context_parallel_size != 1
+             or self.parallel_config.decode_context_parallel_size != 1
+             or self.parallel_config.use_ubatching
+-            or vllm_config.speculative_config is not None
++            or (
++                vllm_config.speculative_config is not None
++                and os.environ.get("VLLM_PP_RELAY_ALLOW_SPEC", "0").lower()
++                not in ("1", "true", "yes")
++            )
+             or vllm_config.kv_transfer_config is not None
+             or attn_cls not in allowed_relay_attn
+         ):
+@@ -1080,7 +1090,7 @@
+             replica = self.pipeline_relay.incoming.kv_source
+             if replica is not None:
+                 # The replica is updated each step, so its first reader always gathers.
+-                replica_prefix = f"{prefix}.layers.{replica}.attn"
++                replica_prefix = f"{prefix}.layers.{replica}.attn.relay_in"
+                 first_reader = next(
+                     (
+                         layer.attn

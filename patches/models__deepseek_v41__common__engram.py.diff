@@ -1,0 +1,81 @@
+--- a/vllm/models/deepseek_v41/common/engram.py
++++ b/vllm/models/deepseek_v41/common/engram.py
+@@ -958,6 +958,58 @@
+     return error is None
+ 
+ 
++_SHARED_KEEPALIVE: list[tuple[object, ...]] = []
++
++
++def _shared_pinned_tensor(num_bytes: int, key_extra: str) -> torch.Tensor | None:
++    """把一张 Engram 表映射到 /dev/shm 共享 backing file 并锁页（ENGRAAM 共享补丁）。
++
++    /dev/shm + mmap(MAP_SHARED) + cudaHostRegister：每个进程拿到自己的 UVA 指针，
++    内核只保留一份物理页。任何异常返回 None，回退原私有 pinned 分配。
++    """
++    tag = os.environ.get("CANOZIIA_ENGRAM_SHM_TAG", "").strip()
++    if not tag:
++        return None
++    shm_dir = os.environ.get("CANOZIIA_ENGRAM_SHM_DIR", "/dev/shm")
++    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in key_extra)
++    path = os.path.join(shm_dir, f"canoziia-engram-{tag}-{safe}-{num_bytes}.bin")
++    try:
++        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
++        try:
++            if os.fstat(fd).st_size != num_bytes:
++                os.ftruncate(fd, num_bytes)
++            mapping = mmap.mmap(
++                fd, num_bytes, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE
++            )
++        finally:
++            os.close(fd)
++        pointer = ctypes.addressof(ctypes.c_char.from_buffer(mapping))
++        result = torch.cuda.cudart().cudaHostRegister(pointer, num_bytes, 0)
++        if result.value != 0:
++            raise RuntimeError(f"cudaHostRegister failed: {result}")
++        owner = np.frombuffer(mapping, dtype=np.uint8)
++        tensor = torch.from_numpy(owner)
++        torch.cuda.init()
++        if not tensor.is_pinned():
++            raise RuntimeError("shared mapping not reported as pinned")
++    except Exception as exc:  # noqa: BLE001
++        logger.warning(
++            "Engram shared /dev/shm mapping unavailable (%s); "
++            "falling back to a private pinned copy",
++            exc,
++        )
++        return None
++    _SHARED_KEEPALIVE.append((mapping, tensor, pointer))
++    logger.info(
++        "Engram table on SHARED /dev/shm mapping: %s (%d bytes, %.2f GiB), tag %s",
++        path,
++        num_bytes,
++        num_bytes / 1024**3,
++        tag,
++    )
++    return tensor
++
++
+ def _allocate_huge_page_storage(num_bytes: int) -> torch.Tensor | None:
+     """Register prefaulted huge pages, or return None for pinned-memory fallback."""
+     if sys.platform != "linux":
+@@ -1343,6 +1395,19 @@
+             self._shared_memory = storage
+             self._weight_loader = storage.load_weight
+             return storage.weight, storage.weight_scale_inv
++        # 先尝试 /dev/shm 共享映射（同表多进程只占一份物理页）
++        _wb = self.part_num_embeddings * self.row_bytes
++        _sb = self.part_num_embeddings * scale_dim
++        _shared = _shared_pinned_tensor(
++            _wb + _sb,
++            key_extra=f"v{self.vocab_start_idx}-h{self.part_n_hash_cols}-t{self.tp_size}",
++        )
++        if _shared is not None:
++            self._packed = _shared
++            return (
++                _shared[:_wb].view(weight_dtype).view(-1, self.row_bytes),
++                _shared[_wb:].view(-1, scale_dim),
++            )
+         # pin_memory rounds up to a power of two. ROCm pins huge pages either way.
+         if self.use_thp or current_platform.is_rocm():
+             weight_bytes = self.part_num_embeddings * self.row_bytes

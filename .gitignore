@@ -1,0 +1,11 @@
+# Docker / build artefacts
+*.tar.gz
+*.log
+
+# local run artefacts
+cache/
+logs/
+
+# python
+__pycache__/
+*.pyc
